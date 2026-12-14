@@ -24,6 +24,47 @@ class Kit(unittest.TestCase):
     def read(self, path):
         return (self.root / path).read_text()
 
+    def awg(self, label="awg"):
+        root = self.root.parent / label
+        zmkit.generate(root, "vpn.example.org", 51973, ["router", "mobile"],
+                       protocol="amneziawg-3.1")
+        return root
+
+    def test_awg31(self):
+        root = self.awg()
+        server = (root / "keys/server.conf").read_text()
+        header = re.search("HeaderProtectionKey = (.+)", server)[1]
+        self.assertEqual(len(base64.b64decode(header, validate=True)), 32)
+        self.assertNotIn(header, (self.awg("second") / "keys/server.conf").read_text())
+        self.assertNotIn("DisableCookies", server)
+        self.assertEqual(len(list((root / "clients").iterdir())), 2)
+        for peer in ("router", "mobile"):
+            data = (root / "clients" / (peer + ".conf")).read_text()
+            for item in ["RandomTrailers = 1", "HeaderProtectionKey = " + header,
+                         *(f"S{i} = 12" for i in range(1, 5))]:
+                self.assertIn(item, data)
+                self.assertIn(item, server)
+            self.assertIn("Endpoint = vpn.example.org:51973", data)
+            self.assertIn("Address = 10.207.64.", data)
+
+    def test_awg_container(self):
+        root = self.awg()
+        service = yaml.safe_load((root / "compose.yaml").read_text())["services"]["vpn"]
+        self.assertEqual(service["devices"], ["/dev/net/tun:/dev/net/tun"])
+        self.assertEqual(service["healthcheck"]["test"][1], "awg")
+        script = root / "build/start.sh"
+        subprocess.run(["sh", "-n", script], check=True)
+        self.assertIn("awg setconf zm0", script.read_text())
+        self.assertNotIn("10.207.63.", script.read_text())
+        self.assertIn("10.207.64.0/24", script.read_text())
+
+    def test_no_legacy_awg(self):
+        for version in ("amneziawg-2.0", "amneziawg", "amneziawg-3.0"):
+            root = self.root.parent / version
+            with self.assertRaises(ValueError):
+                zmkit.generate(root, "vpn.example.org", 51973, ["router"], version)
+            self.assertFalse(root.exists())
+
     def test_isolation(self):
         for file in self.root.rglob("*"):
             self.assertEqual(file.stat().st_mode & 0o077, 0)
